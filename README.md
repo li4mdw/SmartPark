@@ -1,254 +1,237 @@
 # SmartPark
-
-SmartPark is a containerised parking-availability platform built with FastAPI, YOLO, Redis and Kubernetes. It processes images from a simulated camera service, estimates available parking spaces and exposes operational monitoring endpoints.
-
-The project demonstrates service separation, shared caching, external model storage, horizontal scaling, health checks and load testing.
-
-## Architecture
-
+ 
+A containerised parking-availability platform that turns carpark images into ranked recommendations. YOLO inference is served through an async FastAPI service on Kubernetes (GKE), with shared state in Redis, externally mounted models, health probes, autoscaling and repeatable load tests.
+ 
+`Python 3.12` `FastAPI` `Ultralytics YOLO` `Redis` `Docker` `Kubernetes (GKE)` `Locust` `pytest`
+ 
+## Overview
+ 
+SmartPark captures images from a simulated camera service, detects available spaces with YOLO and returns the carparks with the most room. Operators get a dashboard and API endpoints covering carpark status, active users and the loaded model.
+ 
+Detection is only part of the system. Most of the engineering is in serving it reliably: keeping CPU-heavy inference under control inside an async API, giving every replica the same view of the data, and changing models without rebuilding the application.
+ 
 ```text
-Client / Locust
-       |
-       v
-SmartPark API (FastAPI + YOLO)
-       |                     |
-       v                     v
-Camera Simulator           Redis
-(image delivery)           (cache and shared state)
+              ┌──────────────────┐
+              │  Client / Locust │
+              └────────┬─────────┘
+                       │
+              ┌────────▼─────────┐        ┌──────────────────┐
+              │  SmartPark API   │◄──────►│      Redis       │
+              │ (FastAPI + YOLO) │        │ (cache + state)  │
+              └────────┬─────────┘        └──────────────────┘
+                       │
+              ┌────────▼─────────┐
+              │ Camera Simulator │
+              │    (FastAPI)     │
+              └──────────────────┘
 ```
-
-- **SmartPark API** handles routing, orchestration and YOLO inference. Each replica loads its own model and inference worker.
-- **Camera Simulator** represents multiple logical car parks and returns an image for a valid carpark ID.
-- **Redis** provides shared caching, request activity and carpark status across API replicas.
-
-Separating these services allows the API to scale independently while keeping camera delivery and shared state outside the inference container.
-
-## Features
-
-- Parking-space detection using Ultralytics-compatible `.pt` or `.onnx` models
-- Ranked carpark search
-- Annotated images returned as Base64
-- Redis-backed caching and operational state
-- Active-user and model-status monitoring
-- Structured request logging
-- Docker Compose development environment
-- Kubernetes deployments, health probes, persistent storage and autoscaling
-- Locust load-testing scenarios
-
-## Repository layout
-
-```text
-app/                    SmartPark API and application layers
-camera_simulator/       Separate FastAPI camera service
-images/                 Camera simulator dataset
-kubernetes/             Kubernetes deployments and services
-locust/locustfile.py     Load-testing scenarios
-model/README.md          External model setup
-tests/                   Automated API and service tests
-Dockerfile              SmartPark production image
-camera.Dockerfile       Camera simulator image
-compose.yaml             Local multi-container environment
-requirements*.txt       Runtime and development dependencies
-```
-
-## API overview
-
+ 
+## What this demonstrates
+ 
+- **Model serving:** YOLO inference behind an async API, with a configurable limit on concurrent predictions
+- **Horizontal scaling:** operational state held in Redis, so replicas can be added or removed freely
+- **Service separation:** camera delivery, inference and shared state run as independent services
+- **Model delivery:** versioned `.pt` or `.onnx` weights kept outside Git and the Docker image
+- **Kubernetes operations:** deployments, services, health probes, persistent storage, rollouts and autoscaling
+- **Observability:** structured request logs, an operator dashboard and live model status
+- **Testing:** automated tests with fake dependencies, plus Locust scenarios that measure real inference cost
+ 
+## Engineering decisions
+ 
+### Inference
+ 
+- Camera requests run asynchronously because they mostly wait on the network. YOLO predictions are CPU-bound, so each API process runs one at a time by default.
+- Under load, requests queue instead of competing for the same CPU. Throughput grows by adding replicas.
+- Each replica loads its own model. This uses more memory, but avoids running and calling a separate model server.
+ 
+### State and caching
+ 
+- Redis holds cached searches, recent activity and carpark status, so any replica can answer any request.
+- Search results are cached for 30 seconds, trading a little freshness for far less repeated inference.
+- Annotated images are always newly captured, so they show the current view of the carpark.
+ 
+### Model releases
+ 
+- Weights are mounted at runtime: from a local folder in development and from Cloud Storage on GKE.
+- A new model can be deployed without rebuilding the API image.
+- The model version is part of the cache key, which keeps results from different versions separate.
+ 
+### Reliability and deployment
+ 
+- Liveness checks the API process, while readiness checks its required dependencies. A pod can stop receiving traffic without being treated as crashed.
+- Public access and autoscaling have separate manifests, so neither is enabled by the base deployment.
+- Docker Compose runs the same three services locally, with the model directory mounted read-only.
+ 
+### Testing
+ 
+- Fake camera, Redis and inference components keep the automated tests repeatable and independent of deployed infrastructure.
+- Coverage includes API validation, service workflows, caching, concurrency, model management, health checks and error handling.
+- Load tests generate new UUIDs throughout each run, so cached responses don't hide the cost of inference.
+ 
+## Current scope
+ 
+SmartPark uses a fixed image dataset in place of live cameras. User IDs are supplied by the caller for activity tracking and are not a form of authentication. The API and inference scale as one unit, which suits a single model. Larger or multiple models would be a reason to separate them.
+ 
+## API
+ 
 | Route | Purpose |
 | --- | --- |
-| `GET /api/find-carparks?uuid=user-001&n=2` | Samples carparks and returns those with the most available spaces. |
-| `GET /api/annotate-carpark?uuid=user-001&carpark_id=CBD_001` | Returns a newly captured and annotated image as Base64. |
-| `GET /api/operator/carparks` | Returns the latest known status of each carpark. |
-| `GET /api/operator/active-users` | Reports recently active user identifiers. |
-| `GET /api/operator/model` | Reports the loaded model’s format, version and status. |
-| `GET /health/live` | Confirms that the API process is running. |
-| `GET /health/ready` | Confirms that required dependencies are ready. |
-| `GET /dashboard` | Opens the lightweight operator dashboard. |
-
-The default logical ID range is `CBD_001` to `CBD_010`. It can be adjusted using `CARPARK_COUNT`.
-
-## Prerequisites
-
-- Python 3.12
-- Docker Desktop and Docker Compose
-- A compatible YOLO `.pt` or `.onnx` model
-- For Kubernetes: `gcloud`, `kubectl`, a GKE cluster and a Cloud Storage bucket
-
-Model weights are deliberately excluded from the repository and Docker images. See [model/README.md](model/README.md) for setup instructions.
-
-## Run locally with Python
-
-Create a virtual environment and install development dependencies:
-
+| `GET /api/find-carparks?uuid=user-001&n=2` | Sample carparks and return those with the most free spaces |
+| `GET /api/annotate-carpark?uuid=user-001&carpark_id=CBD_001` | Capture an image and return it annotated, as Base64 |
+| `GET /api/operator/carparks` | Latest known status of each carpark |
+| `GET /api/operator/active-users` | Recently active user IDs |
+| `GET /api/operator/model` | Loaded model format, version and status |
+| `GET /health/live` | Liveness check |
+| `GET /health/ready` | Readiness check |
+| `GET /dashboard` | Operator dashboard |
+ 
+Carpark IDs run from `CBD_001` to `CBD_010` by default.
+ 
+## Run locally
+ 
+You need Docker Desktop and a compatible YOLO `.pt` or `.onnx` model. Put the model at `model/model.pt` ([setup notes](model/README.md)), then run:
+ 
+```powershell
+docker compose up --build
+```
+ 
+Check that it is ready and try a search:
+ 
+```powershell
+Invoke-RestMethod "http://localhost:8000/health/ready"
+Invoke-RestMethod "http://localhost:8000/api/find-carparks?uuid=manual-001&n=2"
+```
+ 
+- API docs: `http://localhost:8000/docs`
+- Dashboard: `http://localhost:8000/dashboard`
+- Camera API docs: `http://localhost:8001/docs`
+ 
+`docker compose down` stops everything and keeps the Redis data. Add `--volumes` to delete the data too.
+ 
+<details>
+<summary>Run with Python instead</summary>
+ 
+Set up the environment:
+ 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -r requirements-dev.txt
 ```
-
-Place a compatible model at:
-
-```text
-model/model.pt
-```
-
+ 
 Start Redis:
-
+ 
 ```powershell
 docker run --detach `
   --name smartpark-redis `
   --publish 6379:6379 `
   redis:7-alpine redis-server --appendonly yes
 ```
-
+ 
 Start the camera simulator:
-
+ 
 ```powershell
 python -m uvicorn camera_simulator.main:app --port 8001 --reload
 ```
-
-Start SmartPark in another terminal:
-
+ 
+Start the API in a second terminal with the virtual environment activated:
+ 
 ```powershell
 python -m uvicorn app.main:app --port 8000 --reload
 ```
-
-Verify the application:
-
-```powershell
-Invoke-RestMethod "http://localhost:8000/health/ready"
-Invoke-RestMethod "http://localhost:8000/api/find-carparks?uuid=manual-001&n=2"
-Invoke-RestMethod "http://localhost:8000/api/operator/model"
-```
-
-Open the API documentation at `http://localhost:8000/docs`.
-
-## Run with Docker Compose
-
-Docker Compose builds both application images, starts Redis and mounts the local model directory read-only:
-
-```powershell
-docker compose up --build
-```
-
-Available interfaces:
-
-- API documentation: `http://localhost:8000/docs`
-- Operator dashboard: `http://localhost:8000/dashboard`
-- Camera API: `http://localhost:8001/docs`
-
-Stop the environment:
-
-```powershell
-docker compose down
-```
-
-Redis data remains in its named volume. Remove it only when the stored data is no longer needed:
-
-```powershell
-docker compose down --volumes
-```
-
-## Build the images
-
+ 
+</details>
+ 
+## Deploy to GKE
+ 
+You need `gcloud`, `kubectl`, a GKE cluster and a Cloud Storage bucket for the model.
+ 
 ```powershell
 docker build -t smartpark-api:latest .
 docker build -f camera.Dockerfile -t smartpark-camera:latest .
 ```
-
-The SmartPark image contains only the API and runtime dependencies. The model remains external and must be mounted when the container starts.
-
-Redis uses the official `redis:7-alpine` image and does not require a custom Dockerfile.
-
-## Deploy to Kubernetes
-
-Before deployment:
-
-1. Push both application images to a container registry.
+ 
+1. Tag and push both images to your registry.
 2. Update the image references in the Kubernetes manifests.
-3. Configure the external model bucket using [model/README.md](model/README.md).
-4. Update the bucket name and model path in `kubernetes/smartpark-deployment.yaml`.
-
-Deploy the base environment:
-
+3. Set up the model bucket using [model/README.md](model/README.md).
+4. Set the bucket name and model path in `kubernetes/smartpark-deployment.yaml`.
+ 
 ```powershell
 kubectl apply -k kubernetes
-
+ 
 kubectl rollout status deployment/redis --timeout=180s
 kubectl rollout status deployment/camera-simulator --timeout=180s
 kubectl rollout status deployment/smartpark-api --timeout=300s
-
+ 
 kubectl get deployments,pods,services,pvc
 ```
-
-Expose SmartPark publicly when required:
-
+ 
+To expose the API publicly:
+ 
 ```powershell
 kubectl apply -f kubernetes/smartpark-loadbalancer.yaml
 kubectl get service smartpark-public --watch
 ```
-
-Enable automatic API scaling:
-
+ 
+To turn on autoscaling:
+ 
 ```powershell
 kubectl apply -f kubernetes/smartpark-hpa.yaml
 kubectl get hpa smartpark-api --watch
 ```
-
-Disable autoscaling and return to one replica:
-
+ 
+To turn it off and return to one replica:
+ 
 ```powershell
 kubectl delete hpa smartpark-api --ignore-not-found
 kubectl scale deployment/smartpark-api --replicas=1
 ```
-
-## Load testing
-
-The Locust script supports:
-
-- `find` — tests `/find-carparks`
-- `annotate` — tests `/annotate-carpark`
-- `mixed` — sends approximately 80% search and 20% annotation traffic
-
+ 
+## Tests and load tests
+ 
+```powershell
+python -m pytest
+```
+ 
+For load tests, set the scenario to `find`, `annotate` or `mixed`, and replace `SMARTPARK_HOST` with the API address:
+ 
 ```powershell
 $env:SMARTPARK_SCENARIO = "mixed"
-
+ 
 python -m locust `
   -f locust/locustfile.py `
   --host http://SMARTPARK_HOST
 ```
-
-Open `http://localhost:8089` to configure and run the test.
-
-New UUIDs are generated during testing so cached responses do not hide inference cost.
-
-## Tests
-
-The automated tests use fake camera, Redis and inference components where appropriate, keeping tests repeatable and independent of the deployed infrastructure:
-
-```powershell
-python -m pytest
-```
-
-The suite covers API validation, service workflows, caching, concurrency, model management, health checks and error handling.
-
+ 
+Then open `http://localhost:8089` to start the run.
+ 
 ## Configuration
-
+ 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `MODEL_PATH` | `model/model.pt` | Local or mounted `.pt`/`.onnx` model. |
-| `MODEL_VERSION` | `model-v1` | Model identifier used in metadata and cache keys. |
-| `CAMERA_BASE_URL` | `http://127.0.0.1:8001` | Camera Simulator address. |
-| `REDIS_URL` | `redis://127.0.0.1:6379/0` | Shared Redis connection. |
-| `CARPARK_COUNT` | `10` | Number of logical carparks. |
-| `INFERENCE_CONCURRENCY` | `1` | Predictions allowed concurrently per API process. |
-| `SEARCH_CACHE_TTL_SECONDS` | `30` | Search-result cache lifetime. |
-| `RECENT_USER_WINDOW_SECONDS` | `30` | Active-user reporting window. |
-
-## Design notes
-
-- The API is horizontally scalable because operational state is stored in Redis.
-- Each API replica loads one model and provides an independent inference worker.
-- Camera requests are asynchronous, while CPU-intensive inference is bounded to prevent uncontrolled contention.
-- Redis is kept separate so every API replica sees consistent cached and operational data.
-- Models are externally mounted, allowing model versions to change without rebuilding the application image.
+| `MODEL_PATH` | `model/model.pt` | Path to the `.pt` or `.onnx` model |
+| `MODEL_VERSION` | `model-v1` | Version used in metadata and cache keys |
+| `CAMERA_BASE_URL` | `http://127.0.0.1:8001` | Camera simulator address |
+| `REDIS_URL` | `redis://127.0.0.1:6379/0` | Redis connection |
+| `CARPARK_COUNT` | `10` | Number of simulated carparks |
+| `INFERENCE_CONCURRENCY` | `1` | Predictions allowed at once per API process |
+| `SEARCH_CACHE_TTL_SECONDS` | `30` | Search cache lifetime |
+| `RECENT_USER_WINDOW_SECONDS` | `30` | How long a user counts as active |
+ 
+## Repo layout
+ 
+```text
+app/                  SmartPark API
+camera_simulator/     Camera service
+images/               Camera simulator dataset
+kubernetes/           Deployments, services and autoscaling
+locust/locustfile.py  Load-testing scenarios
+model/README.md       Model setup
+tests/                API and service tests
+Dockerfile            API image
+camera.Dockerfile     Camera simulator image
+compose.yaml          Local environment
+requirements*.txt     Runtime and development dependencies
+```
+ 
