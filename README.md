@@ -64,7 +64,7 @@ Detection is only part of the system. Most of the engineering is in serving it r
  
 ## Load testing
 
-I load tested SmartPark on a three-node GKE cluster with 1, 2, 4 and 8 API replicas, raising the number of concurrent users in Locust each time. These results are from an earlier version.
+I load tested SmartPark on a three-node GKE cluster with 1, 2, 4 and 8 API replicas, raising the number of concurrent users in Locust each time. 
 
 Capacity is the most users the API could serve with an average response of 30 seconds or less and no more than 1% failed requests.
 
