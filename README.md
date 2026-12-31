@@ -34,7 +34,7 @@ Detection is only part of the system. Most of the engineering is in serving it r
 - **Model delivery:** versioned `.pt` or `.onnx` weights kept outside Git and the Docker image
 - **Kubernetes operations:** deployments, services, health probes, persistent storage, rollouts and autoscaling
 - **Observability:** structured request logs, an operator dashboard and live model status
-- **Testing:** automated tests with fake dependencies, plus Locust scenarios that measure real inference cost
+- **Testing:** automated tests with fake dependencies, plus Locust load tests from one to eight replicas
  
 ## Engineering decisions
  
@@ -62,12 +62,28 @@ Detection is only part of the system. Most of the engineering is in serving it r
 - Public access and autoscaling have separate manifests, so neither is enabled by the base deployment.
 - Docker Compose runs the same three services locally, with the model directory mounted read-only.
  
-### Testing
- 
-- Fake camera, Redis and inference components keep the automated tests repeatable and independent of deployed infrastructure.
-- Coverage includes API validation, service workflows, caching, concurrency, model management, health checks and error handling.
-- Load tests generate new UUIDs throughout each run, so cached responses don't hide the cost of inference.
- 
+## Load testing
+
+I load tested SmartPark on a three-node GKE cluster with 1, 2, 4 and 8 API replicas, raising the number of concurrent users in Locust each time. 
+
+Capacity is the most users the API could serve with an average response of 30 seconds or less and no more than 1% failed requests.
+
+| API replicas | Concurrent users | Average response | Failed requests | Limited by |
+| ---: | ---: | ---: | ---: | --- |
+| 1 | ~17 | 30.0 s | 0% | Response time |
+| 2 | ~40 | 30.0 s | 0.3% | Response time |
+| 4 | ~46 | 28.0 s | 1% | Failed requests |
+| 8 | ~62 | 29.4 s | 1% | Failed requests |
+
+![Average response time against concurrent users for one, two, four and eight API replicas](docs/load-test.png)
+
+- **Scaling out worked:** at 20 users, the average response fell from 42 seconds with one replica to 11 with eight.
+- **CPU was the bottleneck:** YOLO ran without a GPU, one prediction at a time per replica, so requests queued. Eight replicas filled the CPU on the nodes, so going from four to eight added only about 35% more capacity.
+- **Redis and the camera service were not the limit:** they used 13 and 33 millicores, against 599 to 999 for the API containers.
+- **Next steps:** use a GPU or a smaller model to speed up each prediction, and add nodes under load so new replicas get their own CPU.
+
+Every request uses a new user ID, so cached responses don't hide the cost of inference.
+
 ## Current scope
  
 SmartPark uses a fixed image dataset in place of live cameras. User IDs are supplied by the caller for activity tracking and are not a form of authentication. The API and inference scale as one unit, which suits a single model. Larger or multiple models would be a reason to separate them.
@@ -188,13 +204,15 @@ kubectl delete hpa smartpark-api --ignore-not-found
 kubectl scale deployment/smartpark-api --replicas=1
 ```
  
-## Tests and load tests
+## Run the tests
+
+The automated tests use fake camera, Redis and inference components, so they need no running services.
  
 ```powershell
 python -m pytest
 ```
  
-For load tests, set the scenario to `find`, `annotate` or `mixed`, and replace `SMARTPARK_HOST` with the API address:
+For load tests, set the scenario to `find`, `annotate` or `mixed` (about four searches to one annotation), and replace `SMARTPARK_HOST` with the API address:
  
 ```powershell
 $env:SMARTPARK_SCENARIO = "mixed"
@@ -227,6 +245,7 @@ camera_simulator/     Camera service
 images/               Camera simulator dataset
 kubernetes/           Deployments, services and autoscaling
 locust/locustfile.py  Load-testing scenarios
+docs/                 Load test graph
 model/README.md       Model setup
 tests/                API and service tests
 Dockerfile            API image
